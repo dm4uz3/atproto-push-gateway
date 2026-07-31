@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"fmt"
+	"strings"
 	"sync"
 
 	_ "github.com/mattn/go-sqlite3"
@@ -64,6 +65,24 @@ func New(dbPath string) (*Store, error) {
 			backfilled_at TEXT DEFAULT (datetime('now'))
 		);
 	`); err != nil {
+		return nil, err
+	}
+
+	// blocks_backfilled predates completion tracking: it recorded the claim and
+	// nothing else, so a failed backfill looked identical to a successful one
+	// and never retried. Add the column if it isn't there yet; SQLite has no
+	// ADD COLUMN IF NOT EXISTS, so a duplicate-column error is the success case
+	// on every run after the first.
+	if _, err := db.Exec("ALTER TABLE blocks_backfilled ADD COLUMN completed_at TEXT"); err != nil {
+		if !strings.Contains(err.Error(), "duplicate column name") {
+			return nil, err
+		}
+	}
+
+	// Drop claims whose backfill never finished (crash, network error, or the
+	// long-standing "we asked the AppView for a PDS endpoint" bug) so the next
+	// startup or registerPush retries them.
+	if _, err := db.Exec("DELETE FROM blocks_backfilled WHERE completed_at IS NULL"); err != nil {
 		return nil, err
 	}
 
@@ -214,6 +233,17 @@ func (s *Store) IsRegistered(did string) bool {
 	return s.registeredDIDs[did]
 }
 
+// RegisteredDIDs returns every DID with at least one push token.
+func (s *Store) RegisteredDIDs() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	dids := make([]string, 0, len(s.registeredDIDs))
+	for did := range s.registeredDIDs {
+		dids = append(dids, did)
+	}
+	return dids
+}
+
 func (s *Store) HasRegisteredDIDs() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -266,9 +296,9 @@ func (s *Store) AddBlock(blockerDID, blockedDID, rkey string) error {
 	return nil
 }
 
-// MarkBlocksBackfilled records that this DID's historical blocks have been
-// fetched. Returns true if the row was newly inserted (i.e. this caller
-// should perform the backfill), false if already done.
+// MarkBlocksBackfilled claims this DID's historical block fetch. Returns true
+// if the row was newly inserted (i.e. this caller should perform the
+// backfill), false if someone already has.
 func (s *Store) MarkBlocksBackfilled(actorDID string) (bool, error) {
 	res, err := s.db.Exec(
 		"INSERT OR IGNORE INTO blocks_backfilled (actor_did) VALUES (?)",
@@ -282,6 +312,16 @@ func (s *Store) MarkBlocksBackfilled(actorDID string) (bool, error) {
 		return false, err
 	}
 	return n > 0, nil
+}
+
+// MarkBlocksBackfillComplete records that the fetch actually finished, which
+// is what stops it being retried at the next startup.
+func (s *Store) MarkBlocksBackfillComplete(actorDID string) error {
+	_, err := s.db.Exec(
+		"UPDATE blocks_backfilled SET completed_at = datetime('now') WHERE actor_did = ?",
+		actorDID,
+	)
+	return err
 }
 
 // RemoveBlockByRKey looks up a block by blocker DID and rkey, then removes it.

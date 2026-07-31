@@ -27,6 +27,36 @@ const (
 type DIDDocument struct {
 	ID                 string               `json:"id"`
 	VerificationMethod []VerificationMethod `json:"verificationMethod"`
+	Service            []Service            `json:"service"`
+}
+
+// Service is a service entry in a DID document. The one we care about is the
+// repo's PDS, `#atproto_pds`.
+type Service struct {
+	ID              string `json:"id"`
+	Type            string `json:"type"`
+	ServiceEndpoint string `json:"serviceEndpoint"`
+}
+
+// PDSEndpoint returns the repo's PDS base URL (no trailing slash).
+//
+// This is where repo reads like com.atproto.repo.listRecords have to go: the
+// AppView answers app.bsky.* queries and returns HTTP 501 for repo endpoints,
+// which is a confusingly quiet way to fail.
+func PDSEndpoint(doc *DIDDocument) (string, error) {
+	if doc == nil {
+		return "", fmt.Errorf("nil DID document")
+	}
+	for _, svc := range doc.Service {
+		if svc.Type != "AtprotoPersonalDataServer" {
+			continue
+		}
+		if !strings.HasPrefix(svc.ServiceEndpoint, "https://") {
+			return "", fmt.Errorf("PDS endpoint %q for %s is not https", svc.ServiceEndpoint, doc.ID)
+		}
+		return strings.TrimSuffix(svc.ServiceEndpoint, "/"), nil
+	}
+	return "", fmt.Errorf("no AtprotoPersonalDataServer service in DID document for %s", doc.ID)
 }
 
 // VerificationMethod represents a verification method in a DID Document.
@@ -59,6 +89,16 @@ type Resolver struct {
 }
 
 func NewResolver() *Resolver {
+	return &Resolver{
+		cache:  make(map[string]cacheEntry),
+		client: NewSafeHTTPClient(requestTimeout),
+	}
+}
+
+// NewSafeHTTPClient returns an HTTP client that refuses to connect to private,
+// loopback or link-local addresses. Use it for any fetch whose URL comes out
+// of a DID document — those are attacker-controlled strings.
+func NewSafeHTTPClient(timeout time.Duration) *http.Client {
 	// Custom transport that blocks resolution to private / loopback /
 	// link-local IP addresses for SSRF protection. Applied on every dial,
 	// including redirects.
@@ -88,20 +128,15 @@ func NewResolver() *Resolver {
 		// later DNS rebinding from affecting this dial.
 		return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
 	}
-	transport := base
-	client := &http.Client{
-		Timeout:   requestTimeout,
-		Transport: transport,
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: base,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 3 {
 				return fmt.Errorf("too many redirects")
 			}
 			return nil
 		},
-	}
-	return &Resolver{
-		cache:  make(map[string]cacheEntry),
-		client: client,
 	}
 }
 
