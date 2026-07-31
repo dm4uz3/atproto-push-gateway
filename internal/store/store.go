@@ -22,6 +22,12 @@ type Block struct {
 	RKey       string
 }
 
+type Follow struct {
+	FollowerDID string
+	FollowedDID string
+	RKey        string
+}
+
 type Store struct {
 	db         *sql.DB
 	mu         sync.RWMutex
@@ -29,6 +35,9 @@ type Store struct {
 	blocks              map[string]map[string]bool   // blocker -> blocked -> true
 	blocksByRKey        map[string]map[string]string // blocker -> rkey -> blocked
 	verificationsByRKey map[string]map[string]string // verifier -> rkey -> subject
+	follows             map[string]map[string]bool   // follower -> followed -> true
+	followsByRKey       map[string]map[string]string // follower -> rkey -> followed
+	followsBackfilled   map[string]bool              // DID -> historical follows fully fetched
 }
 
 func New(dbPath string) (*Store, error) {
@@ -64,6 +73,18 @@ func New(dbPath string) (*Store, error) {
 			actor_did TEXT PRIMARY KEY,
 			backfilled_at TEXT DEFAULT (datetime('now'))
 		);
+		CREATE TABLE IF NOT EXISTS follows (
+			follower_did TEXT NOT NULL,
+			followed_did TEXT NOT NULL,
+			rkey TEXT NOT NULL DEFAULT '',
+			PRIMARY KEY (follower_did, followed_did)
+		);
+		CREATE INDEX IF NOT EXISTS idx_follows_rkey ON follows (follower_did, rkey);
+		CREATE TABLE IF NOT EXISTS follows_backfilled (
+			actor_did TEXT PRIMARY KEY,
+			claimed_at TEXT DEFAULT (datetime('now')),
+			completed_at TEXT
+		);
 	`); err != nil {
 		return nil, err
 	}
@@ -81,9 +102,13 @@ func New(dbPath string) (*Store, error) {
 
 	// Drop claims whose backfill never finished (crash, network error, or the
 	// long-standing "we asked the AppView for a PDS endpoint" bug) so the next
-	// startup or registerPush retries them.
-	if _, err := db.Exec("DELETE FROM blocks_backfilled WHERE completed_at IS NULL"); err != nil {
-		return nil, err
+	// startup or registerPush retries them. An incomplete follow backfill in
+	// particular is not harmless: filtering on a half-empty follow set
+	// silently drops real notifications.
+	for _, table := range []string{"blocks_backfilled", "follows_backfilled"} {
+		if _, err := db.Exec("DELETE FROM " + table + " WHERE completed_at IS NULL"); err != nil {
+			return nil, err
+		}
 	}
 
 	s := &Store{
@@ -92,6 +117,9 @@ func New(dbPath string) (*Store, error) {
 		blocks:              make(map[string]map[string]bool),
 		blocksByRKey:        make(map[string]map[string]string),
 		verificationsByRKey: make(map[string]map[string]string),
+		follows:             make(map[string]map[string]bool),
+		followsByRKey:       make(map[string]map[string]string),
+		followsBackfilled:   make(map[string]bool),
 	}
 
 	// loadIntoMemory is called without holding locks because the Store has not
@@ -157,6 +185,43 @@ func (s *Store) loadIntoMemory() error {
 			s.verificationsByRKey[verifier] = make(map[string]string)
 		}
 		s.verificationsByRKey[verifier][rkey] = subject
+	}
+
+	// Load follows
+	followRows, err := s.db.Query("SELECT follower_did, followed_did, rkey FROM follows")
+	if err != nil {
+		return err
+	}
+	defer followRows.Close()
+	for followRows.Next() {
+		var follower, followed, rkey string
+		if err := followRows.Scan(&follower, &followed, &rkey); err != nil {
+			return err
+		}
+		if s.follows[follower] == nil {
+			s.follows[follower] = make(map[string]bool)
+		}
+		s.follows[follower][followed] = true
+		if rkey != "" {
+			if s.followsByRKey[follower] == nil {
+				s.followsByRKey[follower] = make(map[string]string)
+			}
+			s.followsByRKey[follower][rkey] = followed
+		}
+	}
+
+	// Load completed follow backfills
+	backfillRows, err := s.db.Query("SELECT actor_did FROM follows_backfilled WHERE completed_at IS NOT NULL")
+	if err != nil {
+		return err
+	}
+	defer backfillRows.Close()
+	for backfillRows.Next() {
+		var did string
+		if err := backfillRows.Scan(&did); err != nil {
+			return err
+		}
+		s.followsBackfilled[did] = true
 	}
 
 	return nil
@@ -390,6 +455,142 @@ func (s *Store) GetStats() (tokenCount int, blockCount int, didCount int) {
 	didCount = len(s.registeredDIDs)
 	s.mu.RUnlock()
 	return
+}
+
+// GetFollowStats returns the number of tracked follow edges and the number of
+// DIDs whose historical follows have been fully backfilled.
+func (s *Store) GetFollowStats() (followCount int, backfilledDIDs int) {
+	s.db.QueryRow("SELECT COUNT(*) FROM follows").Scan(&followCount)
+	s.mu.RLock()
+	backfilledDIDs = len(s.followsBackfilled)
+	s.mu.RUnlock()
+	return
+}
+
+// AddFollow records that followerDID follows followedDID. Only follows whose
+// follower is registered with this gateway are worth storing — the follow
+// graph is only ever consulted as "does this recipient follow that actor".
+func (s *Store) AddFollow(followerDID, followedDID, rkey string) error {
+	_, err := s.db.Exec(
+		"INSERT OR REPLACE INTO follows (follower_did, followed_did, rkey) VALUES (?, ?, ?)",
+		followerDID, followedDID, rkey,
+	)
+	if err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	if s.follows[followerDID] == nil {
+		s.follows[followerDID] = make(map[string]bool)
+	}
+	s.follows[followerDID][followedDID] = true
+	if rkey != "" {
+		if s.followsByRKey[followerDID] == nil {
+			s.followsByRKey[followerDID] = make(map[string]string)
+		}
+		s.followsByRKey[followerDID][rkey] = followedDID
+	}
+	s.mu.Unlock()
+
+	return nil
+}
+
+// RemoveFollowByRKey looks up a follow by follower DID and rkey, then removes
+// it. Returns the followed DID if found, or empty string if not found.
+func (s *Store) RemoveFollowByRKey(followerDID, rkey string) (string, error) {
+	s.mu.RLock()
+	followedDID := ""
+	if s.followsByRKey[followerDID] != nil {
+		followedDID = s.followsByRKey[followerDID][rkey]
+	}
+	s.mu.RUnlock()
+
+	if followedDID == "" {
+		return "", nil
+	}
+
+	if _, err := s.db.Exec(
+		"DELETE FROM follows WHERE follower_did = ? AND followed_did = ?",
+		followerDID, followedDID,
+	); err != nil {
+		return "", err
+	}
+
+	s.mu.Lock()
+	if s.follows[followerDID] != nil {
+		delete(s.follows[followerDID], followedDID)
+	}
+	if s.followsByRKey[followerDID] != nil {
+		delete(s.followsByRKey[followerDID], rkey)
+	}
+	s.mu.Unlock()
+
+	return followedDID, nil
+}
+
+// IsFollowing reports whether followerDID follows followedDID, according to
+// the follow graph this gateway has mirrored. Only meaningful for DIDs where
+// HasCompleteFollows is true.
+func (s *Store) IsFollowing(followerDID, followedDID string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.follows[followerDID] != nil && s.follows[followerDID][followedDID]
+}
+
+// ClaimFollowsBackfill claims the historical follow fetch for this DID.
+// Returns true if the caller won the claim and should perform the backfill.
+// The claim is only converted into "this DID's follow set is trustworthy" by a
+// later MarkFollowsBackfillComplete.
+func (s *Store) ClaimFollowsBackfill(actorDID string) (bool, error) {
+	res, err := s.db.Exec(
+		"INSERT OR IGNORE INTO follows_backfilled (actor_did) VALUES (?)",
+		actorDID,
+	)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+// MarkFollowsBackfillComplete records that this DID's follow set is complete,
+// which is what allows follows-based filtering to be enforced for it.
+func (s *Store) MarkFollowsBackfillComplete(actorDID string) error {
+	if _, err := s.db.Exec(
+		"UPDATE follows_backfilled SET completed_at = datetime('now') WHERE actor_did = ?",
+		actorDID,
+	); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	s.followsBackfilled[actorDID] = true
+	s.mu.Unlock()
+
+	return nil
+}
+
+// ReleaseFollowsBackfill drops a failed claim so the next registerPush retries
+// it.
+func (s *Store) ReleaseFollowsBackfill(actorDID string) error {
+	_, err := s.db.Exec(
+		"DELETE FROM follows_backfilled WHERE actor_did = ? AND completed_at IS NULL",
+		actorDID,
+	)
+	return err
+}
+
+// HasCompleteFollows reports whether this DID's follow set has been fully
+// backfilled. Filtering on "people I follow" is only safe once it has — before
+// that the follow set is partial and enforcing it would silently swallow
+// notifications.
+func (s *Store) HasCompleteFollows(did string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.followsBackfilled[did]
 }
 
 func (s *Store) AddVerification(verifierDID, subjectDID, rkey string) error {

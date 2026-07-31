@@ -32,6 +32,34 @@ const (
 	wsMaxMessageBytes = 1 << 20 // 1 MiB per frame
 )
 
+// Notification reasons, as they appear in the push payload's "reason" field.
+const (
+	reasonLike            = "like"
+	reasonLikeViaRepost   = "like-via-repost"
+	reasonRepost          = "repost"
+	reasonRepostViaRepost = "repost-via-repost"
+	reasonReply           = "reply"
+	reasonQuote           = "quote"
+	reasonMention         = "mention"
+	reasonFollow          = "follow"
+	reasonVerified        = "verified"
+	reasonUnverified      = "unverified"
+)
+
+// followsOnly reasons are the spammy ones: they only earn a push when the
+// actor is someone the recipient follows. Everything not listed here — a new
+// follower, a verification — is exactly the notification you still want from a
+// stranger, which is the same split Bluesky's own notification prefs draw.
+var followsOnly = map[string]bool{
+	reasonLike:            true,
+	reasonLikeViaRepost:   true,
+	reasonRepost:          true,
+	reasonRepostViaRepost: true,
+	reasonReply:           true,
+	reasonQuote:           true,
+	reasonMention:         true,
+}
+
 type Event struct {
 	DID    string       `json:"did"`
 	TimeUS int64        `json:"time_us"`
@@ -118,12 +146,17 @@ type Consumer struct {
 	commitCh        chan dispatchItem
 	eventsDropped   atomic.Int64
 
+	// DIDs already warned about for an incomplete follow backfill, so the
+	// warning is one line per DID per process rather than one per event.
+	warnedIncompleteFollows sync.Map
+
 	// Stats
 	eventsReceived atomic.Int64
 	bytesReceived  atomic.Int64
 	pushesSent     atomic.Int64
 	pushErrors     atomic.Int64
 	matchedEvents  atomic.Int64
+	filteredEvents atomic.Int64
 }
 
 type Stats struct {
@@ -132,6 +165,7 @@ type Stats struct {
 	PushesSent     int64 `json:"pushesSent"`
 	PushErrors     int64 `json:"pushErrors"`
 	MatchedEvents  int64 `json:"matchedEvents"`
+	FilteredEvents int64 `json:"filteredEvents"`
 	EventsDropped  int64 `json:"eventsDropped"`
 	LastCursor     int64 `json:"lastCursor"`
 }
@@ -143,6 +177,7 @@ func (c *Consumer) GetStats() Stats {
 		PushesSent:     c.pushesSent.Load(),
 		PushErrors:     c.pushErrors.Load(),
 		MatchedEvents:  c.matchedEvents.Load(),
+		FilteredEvents: c.filteredEvents.Load(),
 		EventsDropped:  c.eventsDropped.Load(),
 		LastCursor:     c.lastCursor.Load(),
 	}
@@ -405,6 +440,8 @@ func (c *Consumer) handleCommit(actorDID string, commit *CommitEvent) {
 	case "app.bsky.graph.follow":
 		if commit.Operation == "create" {
 			c.handleFollow(actorDID, commit.RKey, commit.Record)
+		} else if commit.Operation == "delete" {
+			c.handleFollowDelete(actorDID, commit.RKey)
 		}
 	case "app.bsky.graph.block":
 		if commit.Operation == "create" {
@@ -468,25 +505,25 @@ func (c *Consumer) handleLike(actorDID string, rkey string, record json.RawMessa
 
 	// The firehose carries every like on the network. Skip the AppView
 	// fetch unless at least one potential recipient (the post author or,
-	// for like-via-repost, the reposter) is registered with this gateway.
+	// for like-via-repost, the reposter) actually wants this notification.
 	reposterDID := ""
 	if like.Via != nil {
 		reposterDID = extractDIDFromURI(like.Via.URI)
 	}
-	targetReg := c.store.IsRegistered(targetDID)
-	reposterReg := reposterDID != "" && reposterDID != actorDID && reposterDID != targetDID &&
-		c.store.IsRegistered(reposterDID)
-	if !targetReg && !reposterReg {
+	targetWants := c.shouldNotify(actorDID, targetDID, reasonLike)
+	reposterWants := reposterDID != "" && reposterDID != actorDID && reposterDID != targetDID &&
+		c.shouldNotify(actorDID, reposterDID, reasonLikeViaRepost)
+	if !targetWants && !reposterWants {
 		return
 	}
 
 	postText, hasEmbed := c.fetchSubjectPost(like.Subject.URI)
 	recordURI := fmt.Sprintf("at://%s/app.bsky.feed.like/%s", actorDID, rkey)
-	if targetReg {
-		c.sendNotification(actorDID, targetDID, "like", recordURI, like.Subject.URI, postText, hasEmbed)
+	if targetWants {
+		c.dispatch(actorDID, targetDID, reasonLike, recordURI, like.Subject.URI, postText, hasEmbed)
 	}
-	if reposterReg {
-		c.sendNotification(actorDID, reposterDID, "like-via-repost", recordURI, like.Subject.URI, postText, hasEmbed)
+	if reposterWants {
+		c.dispatch(actorDID, reposterDID, reasonLikeViaRepost, recordURI, like.Subject.URI, postText, hasEmbed)
 	}
 }
 
@@ -502,25 +539,25 @@ func (c *Consumer) handleRepost(actorDID string, rkey string, record json.RawMes
 	}
 
 	// See handleLike: skip the AppView fetch unless at least one
-	// potential recipient is registered with this gateway.
+	// potential recipient actually wants this notification.
 	reposterDID := ""
 	if repost.Via != nil {
 		reposterDID = extractDIDFromURI(repost.Via.URI)
 	}
-	targetReg := c.store.IsRegistered(targetDID)
-	reposterReg := reposterDID != "" && reposterDID != actorDID && reposterDID != targetDID &&
-		c.store.IsRegistered(reposterDID)
-	if !targetReg && !reposterReg {
+	targetWants := c.shouldNotify(actorDID, targetDID, reasonRepost)
+	reposterWants := reposterDID != "" && reposterDID != actorDID && reposterDID != targetDID &&
+		c.shouldNotify(actorDID, reposterDID, reasonRepostViaRepost)
+	if !targetWants && !reposterWants {
 		return
 	}
 
 	postText, hasEmbed := c.fetchSubjectPost(repost.Subject.URI)
 	recordURI := fmt.Sprintf("at://%s/app.bsky.feed.repost/%s", actorDID, rkey)
-	if targetReg {
-		c.sendNotification(actorDID, targetDID, "repost", recordURI, repost.Subject.URI, postText, hasEmbed)
+	if targetWants {
+		c.dispatch(actorDID, targetDID, reasonRepost, recordURI, repost.Subject.URI, postText, hasEmbed)
 	}
-	if reposterReg {
-		c.sendNotification(actorDID, reposterDID, "repost-via-repost", recordURI, repost.Subject.URI, postText, hasEmbed)
+	if reposterWants {
+		c.dispatch(actorDID, reposterDID, reasonRepostViaRepost, recordURI, repost.Subject.URI, postText, hasEmbed)
 	}
 }
 
@@ -536,21 +573,21 @@ func (c *Consumer) handlePost(actorDID string, rkey string, record json.RawMessa
 	if post.Reply != nil {
 		targetDID := extractDIDFromURI(post.Reply.Parent.URI)
 		if targetDID != "" && targetDID != actorDID {
-			c.sendNotification(actorDID, targetDID, "reply", postURI, post.Reply.Parent.URI, postText, hasEmbed)
+			c.sendNotification(actorDID, targetDID, reasonReply, postURI, post.Reply.Parent.URI, postText, hasEmbed)
 		}
 	}
 
 	if post.Embed != nil && post.Embed.Type == "app.bsky.embed.record" && post.Embed.Record != nil {
 		targetDID := extractDIDFromURI(post.Embed.Record.URI)
 		if targetDID != "" && targetDID != actorDID {
-			c.sendNotification(actorDID, targetDID, "quote", postURI, post.Embed.Record.URI, postText, hasEmbed)
+			c.sendNotification(actorDID, targetDID, reasonQuote, postURI, post.Embed.Record.URI, postText, hasEmbed)
 		}
 	}
 
 	for _, facet := range post.Facets {
 		for _, feature := range facet.Features {
 			if feature.Type == "app.bsky.richtext.facet#mention" && feature.DID != "" && feature.DID != actorDID {
-				c.sendNotification(actorDID, feature.DID, "mention", postURI, "", postText, hasEmbed)
+				c.sendNotification(actorDID, feature.DID, reasonMention, postURI, "", postText, hasEmbed)
 			}
 		}
 	}
@@ -566,8 +603,32 @@ func (c *Consumer) handleFollow(actorDID string, rkey string, record json.RawMes
 		return
 	}
 
+	// Mirror the follow graph for registered users so follows-based filtering
+	// keeps up without re-fetching. Registration is checked first because this
+	// runs for every follow on the network.
+	if c.store.IsRegistered(actorDID) {
+		if err := c.store.AddFollow(actorDID, follow.Subject, rkey); err != nil {
+			log.Printf("[jetstream] error recording follow %s -> %s: %v", actorDID, follow.Subject, err)
+		}
+	}
+
 	recordURI := fmt.Sprintf("at://%s/app.bsky.graph.follow/%s", actorDID, rkey)
-	c.sendNotification(actorDID, follow.Subject, "follow", recordURI, "", "", false)
+	c.sendNotification(actorDID, follow.Subject, reasonFollow, recordURI, "", "", false)
+}
+
+func (c *Consumer) handleFollowDelete(actorDID string, rkey string) {
+	if rkey == "" || !c.store.IsRegistered(actorDID) {
+		return
+	}
+
+	followedDID, err := c.store.RemoveFollowByRKey(actorDID, rkey)
+	if err != nil {
+		log.Printf("[jetstream] error removing follow by rkey: %v", err)
+		return
+	}
+	if followedDID != "" {
+		log.Printf("[jetstream] unfollow: %s unfollowed %s (rkey=%s)", actorDID, followedDID, rkey)
+	}
 }
 
 func (c *Consumer) handleBlockCreate(actorDID string, rkey string, record json.RawMessage) {
@@ -621,7 +682,7 @@ func (c *Consumer) handleVerificationCreate(verifierDID string, rkey string, rec
 	}
 
 	recordURI := fmt.Sprintf("at://%s/app.bsky.graph.verification/%s", verifierDID, rkey)
-	c.sendNotification(verifierDID, verification.Subject, "verified", recordURI, "", "", false)
+	c.sendNotification(verifierDID, verification.Subject, reasonVerified, recordURI, "", "", false)
 	log.Printf("[jetstream] verified: %s verified %s (rkey=%s)", verifierDID, verification.Subject, rkey)
 }
 
@@ -645,7 +706,7 @@ func (c *Consumer) handleVerificationDelete(verifierDID string, rkey string) {
 	}
 
 	recordURI := fmt.Sprintf("at://%s/app.bsky.graph.verification/%s", verifierDID, rkey)
-	c.sendNotification(verifierDID, subjectDID, "unverified", recordURI, "", "", false)
+	c.sendNotification(verifierDID, subjectDID, reasonUnverified, recordURI, "", "", false)
 	log.Printf("[jetstream] unverified: %s unverified %s (rkey=%s)", verifierDID, subjectDID, rkey)
 }
 
@@ -676,16 +737,55 @@ func (c *Consumer) fetchSubjectPost(uri string) (string, bool) {
 	return text, hasEmbed
 }
 
-func (c *Consumer) sendNotification(actorDID, targetDID, reason, recordURI, subjectURI, postText string, hasEmbed bool) {
+// shouldNotify is the single gate every notification passes through:
+// registration, blocks, and then the follows-only policy.
+//
+// It is deliberately callable before the AppView post-text fetch so a
+// filtered-out event never costs an HTTP request — see handleLike.
+func (c *Consumer) shouldNotify(actorDID, targetDID, reason string) bool {
 	if !c.store.IsRegistered(targetDID) {
-		return
+		return false
 	}
 
 	if c.store.IsBlocked(actorDID, targetDID) {
 		log.Printf("[jetstream] suppressed %s notification: blocked (%s -> %s)", reason, actorDID, targetDID)
-		return
+		c.filteredEvents.Add(1)
+		return false
 	}
 
+	if !followsOnly[reason] {
+		return true
+	}
+
+	// Enforcing follows-only against a half-mirrored follow set would drop
+	// real notifications and look exactly like the gateway being broken, so
+	// fall through to "all" until the backfill has actually completed.
+	if !c.store.HasCompleteFollows(targetDID) {
+		if _, warned := c.warnedIncompleteFollows.LoadOrStore(targetDID, true); !warned {
+			log.Printf("[jetstream] follow backfill for %s is incomplete; passing everything through until it finishes", targetDID)
+		}
+		return true
+	}
+
+	if !c.store.IsFollowing(targetDID, actorDID) {
+		c.filteredEvents.Add(1)
+		return false
+	}
+
+	return true
+}
+
+func (c *Consumer) sendNotification(actorDID, targetDID, reason, recordURI, subjectURI, postText string, hasEmbed bool) {
+	if !c.shouldNotify(actorDID, targetDID, reason) {
+		return
+	}
+	c.dispatch(actorDID, targetDID, reason, recordURI, subjectURI, postText, hasEmbed)
+}
+
+// dispatch renders and sends a notification that has already passed
+// shouldNotify. Callers that gate early (to skip an AppView fetch) call this
+// directly so the policy isn't evaluated — or logged — twice.
+func (c *Consumer) dispatch(actorDID, targetDID, reason, recordURI, subjectURI, postText string, hasEmbed bool) {
 	tokens, err := c.store.GetTokensForDID(targetDID)
 	if err != nil {
 		log.Printf("[jetstream] error getting tokens for %s: %v", targetDID, err)

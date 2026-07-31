@@ -236,6 +236,7 @@ func main() {
 	handler := xrpc.NewHandler(s, devMode, serviceDID, func() interface{} { return consumer.GetStats() }, consumer.NotifyTokenRegistered)
 	handler.RegisterRoutes(mux, serviceDID)
 	handler.StartPendingBlocksBackfills()
+	handler.StartPendingFollowsBackfills()
 
 	bindAddr := ":" + port
 	if devMode && !devModeAllowPublic {

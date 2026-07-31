@@ -10,6 +10,18 @@ Notifications that carry no post text (likes, reposts, follows, verified/unverif
 
 Like/repost/like-via-repost/repost-via-repost bodies carry the *subject* post's text, not the liker/reposter's. This text is cached in Redis (key `posttext:v1:<at-uri>`, default TTL 24h). Cache misses trigger a single `app.bsky.feed.getPosts` call to the AppView; concurrent misses for the same post are deduplicated via a singleflight group. When Redis is disabled, unreachable, or the AppView fetch fails, these notifications fall back to a ZWSP body — the user sees the title ("Alice liked your post") but no preview.
 
+## Filtering
+
+Every notification passes through `Consumer.shouldNotify` before anything is rendered or fetched:
+
+1. the recipient must have a registered push token
+2. neither party may block the other
+3. **follows-only reasons** (`like`, `like-via-repost`, `repost`, `repost-via-repost`, `reply`, `quote`, `mention`) only fire when the recipient follows the actor
+
+`follow`, `verified` and `unverified` are never filtered by the follow graph — a new follower you don't know yet is the whole point of that notification. This is the same split Bluesky's AppView-side notification preferences draw, reimplemented here because those preferences are unreadable to this gateway (it only ever holds an inbound service-auth JWT scoped to itself).
+
+The follow graph is mirrored from public data: `com.atproto.repo.listRecords` on `registerPush`, then kept live from the Jetstream `app.bsky.graph.follow` create/delete stream. Filtering is only enforced once a DID's backfill has *completed* — until then that DID receives everything, because enforcing a half-mirrored follow set would silently swallow real notifications. `/health` exposes `trackedFollows`, `followsReadyDIDs` and `jetstream.filteredEvents` to make that state visible.
+
 ## Implemented
 
 ### like

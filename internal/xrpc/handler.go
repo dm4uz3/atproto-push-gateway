@@ -90,11 +90,17 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, serviceDID string) {
 	// Health check
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		tokens, blocks, dids := h.store.GetStats()
+		follows, followBackfilled := h.store.GetFollowStats()
 		result := map[string]interface{}{
 			"status":         "ok",
 			"registeredDIDs": dids,
 			"totalTokens":    tokens,
 			"trackedBlocks":  blocks,
+			"trackedFollows": follows,
+			// DIDs whose follow set is complete enough to filter on. If this
+			// is below registeredDIDs, someone's follows-only filtering is
+			// still passing everything through.
+			"followsReadyDIDs": followBackfilled,
 		}
 		if h.statsProvider != nil {
 			result["jetstream"] = h.statsProvider()
@@ -162,6 +168,7 @@ func (h *Handler) handleRegisterPush(w http.ResponseWriter, r *http.Request) {
 
 	log.Printf("[xrpc] registered token for %s (%s/%s)", actorDID, req.Platform, req.AppID)
 	h.maybeStartBlocksBackfill(actorDID)
+	h.maybeStartFollowsBackfill(actorDID)
 	if h.onTokenRegistered != nil {
 		h.onTokenRegistered()
 	}
