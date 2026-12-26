@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/dracoblue/atproto-push-gateway/internal/jetstream"
+	"github.com/dracoblue/atproto-push-gateway/internal/metrics"
 	"github.com/dracoblue/atproto-push-gateway/internal/posttext"
 	"github.com/dracoblue/atproto-push-gateway/internal/profile"
 	"github.com/dracoblue/atproto-push-gateway/internal/push"
@@ -261,6 +262,20 @@ func main() {
 			log.Fatalf("Server error: %v", err)
 		}
 	}()
+
+	// its own listener, because the main port is proxied to the internet
+	if metricsAddr := getEnv("PUSH_GATEWAY_METRICS_ADDR", ""); metricsAddr != "" {
+		metricsMux := http.NewServeMux()
+		metricsMux.Handle("GET /metrics", metrics.Handler(s, consumer.GetStats))
+		metricsSrv := &http.Server{Addr: metricsAddr, Handler: metricsMux, ReadHeaderTimeout: 10 * time.Second}
+		go func() {
+			log.Printf("  Metrics on %s", metricsAddr)
+			// stats are a nice-to-have, never take notifications down over them
+			if err := metricsSrv.ListenAndServe(); err != nil {
+				log.Printf("metrics server error: %v", err)
+			}
+		}()
+	}
 
 	// Wait for shutdown signal
 	sigCh := make(chan os.Signal, 1)

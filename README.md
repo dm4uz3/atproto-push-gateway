@@ -174,6 +174,7 @@ docker run -d \
 |---|---|---|
 | `PUSH_GATEWAY_DID` | `did:web:localhost` | Your service DID (e.g. `did:web:push.example.org`) |
 | `PUSH_GATEWAY_PORT` | `8080` | HTTP server port |
+| `PUSH_GATEWAY_METRICS_ADDR` | *(empty)* | address for prometheus `/metrics`, e.g. `:9464`. off when empty. dont expose it publicly |
 | `SQLITE_PATH` | `./push-gateway.db` | Path to SQLite database file |
 | `JETSTREAM_URL` | `wss://jetstream2.us-east.bsky.network/subscribe` | Jetstream WebSocket URL |
 | `EXPO_PUSH_ACCESS_TOKEN` | (empty) | Expo Push API access token |
