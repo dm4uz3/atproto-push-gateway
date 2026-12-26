@@ -41,7 +41,9 @@ type Store struct {
 }
 
 func New(dbPath string) (*Store, error) {
-	db, err := sql.Open("sqlite3", dbPath+"?_journal_mode=WAL")
+	// immediate: a transaction that reads first and writes later can't be made to
+	// wait for the lock, sqlite fails it on the spot with "database is locked"
+	db, err := sql.Open("sqlite3", dbPath+"?_journal_mode=WAL&_txlock=immediate")
 	if err != nil {
 		return nil, err
 	}
